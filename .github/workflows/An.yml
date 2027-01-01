@@ -1,0 +1,126 @@
+name: Android
+
+on:
+  push:
+    branches: [main, 'feat/android']
+    paths:
+      - 'android/**'
+      - 'scripts/android-build.sh'
+      - '.github/workflows/android.yml'
+      - 'src/render/GL.*'
+      - 'src/app/NativeDialog.*'
+      - 'src/app/AndroidHttp.*'
+      - 'src/app/StoreBilling.*'
+      - 'src/app/main.cpp'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+    tags: ['v*', '!v*-signtest*']
+  schedule:
+    - cron: '17 9 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  apk:
+    name: APK (${{ matrix.abi }})
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 500M
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install dependencies
+        run: |
+          sudo ./packaging/linux/apt-retry.sh update -qq
+          sudo ./packaging/linux/apt-retry.sh install -y -qq --no-install-recommends ccache ninja-build >/dev/null
+          command -v ccache >/dev/null && command -v ninja >/dev/null || { echo "::error::ccache or ninja did not install"; exit 1; }
+          mkdir -p ~/.gradle/init.d && cp .github/ci-mirror.init.gradle ~/.gradle/init.d/
+          command -v gradle && gradle --version | head -3
+          echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
+      - name: Compiler cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-android-${{ matrix.abi }}.${{ github.sha }}
+          restore-keys: ccache-android-${{ matrix.abi }}.
+      - name: Gradle dependencies
+        id: gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: gradle-android-${{ hashFiles('android/**/*.gradle', 'android/gradle.properties') }}
+          restore-keys: gradle-android-
+      - name: Resolve Gradle dependencies
+        id: resolve
+        shell: bash
+        run: |
+          command -v gradle >/dev/null || { echo "gradle is not on the runner's PATH" >&2; exit 1; }
+          n=0
+          for pause in 0 30 90; do
+            n=$((n + 1))
+            sleep "$pause"
+            if (cd android && gradle --no-daemon -q -I resolve-all.init.gradle sfResolveAll) 2>&1 | tee resolve.log; then
+              exit 0
+            fi
+            echo "retry $n failed: $(grep -E 'Could not|status code|timed out|Connection reset|sfResolveAll:|What went wrong' -m1 resolve.log || tail -1 resolve.log)"
+          done
+          echo "Gradle dependencies: not resolved after 3 tries" >&2
+          exit 1
+      - name: Build
+        shell: bash
+        run: |
+          scripts/android-build.sh --members --abi ${{ matrix.abi }} --out build-android/${{ matrix.abi }} \
+            ${{ startsWith(github.ref, 'refs/tags/v') && '--unsigned' || '' }} | tee apk-path.txt
+      - name: Compiler cache (save; main only)
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ccache-android-${{ matrix.abi }}.${{ github.sha }}
+      - name: Gradle dependencies (save)
+        if: always() && steps.resolve.outcome == 'success' && steps.gradle-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: gradle-android-${{ hashFiles('android/**/*.gradle', 'android/gradle.properties') }}
+      - name: Check the APK
+        run: |
+          apk=$(tail -1 apk-path.txt)
+          ls -l "$apk"
+          unzip -l "$apk" | grep -E 'lib/${{ matrix.abi }}/lib(main|SDL3)\.so' | tee -a "$GITHUB_STEP_SUMMARY"
+          unzip -l "$apk" | grep -E 'assets/(LICENSE|THIRD_PARTY_NOTICES\.md)$' | tee -a "$GITHUB_STEP_SUMMARY" | wc -l | grep -qx 2
+          perms=$("$ANDROID_HOME"/build-tools/$(ls "$ANDROID_HOME"/build-tools | sort -V | tail -1)/aapt2 dump permissions "$apk" | tee -a "$GITHUB_STEP_SUMMARY")
+          bad=$(grep -cE 'ACCESS_NETWORK_STATE|vending\.BILLING' <<<"$perms" || true)
+          dex=$(unzip -p "$apk" 'classes*.dex' | grep -ac 'Lcom/android/billingclient/' || true)
+          if [ "$bad" != 0 ] || [ "$dex" != 0 ]; then echo "store billing in the sideloaded APK ($bad permissions, $dex dex hits)" >&2; exit 1; fi
+          tools="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          [ "$(grep -c 'uses-permission' <<<"$perms" || true)" = 1 ] && grep -q 'android.permission.INTERNET' <<<"$perms" || { echo "members' APK: INTERNET must be its only permission" >&2; exit 1; }
+          [ "$(unzip -p "$apk" 'classes*.dex' | grep -ac 'Lorg/sculptforge/app/MemberSignin;' || true)" != 0 ] || { echo "members' APK: no MemberSignin" >&2; exit 1; }
+          tree=$("$tools"/aapt2 dump xmltree --file AndroidManifest.xml "$apk")
+          for want in networkSecurityConfig dataExtractionRules 'usesCleartextTraffic.*=false' 'allowBackup.*=false'; do
+            grep -qE "$want" <<<"$tree" || { echo "members' APK manifest: $want missing" >&2; exit 1; }
+          done
+          res=$("$tools"/aapt2 dump resources "$apk")
+          xmlres() { local f; f=$(grep -A3 "xml/$1\$" <<<"$res" | grep -o 'res/[^ ]*\.xml' | head -1); [ -n "$f" ] || { echo "members' APK: no xml/$1" >&2; exit 1; }; "$tools"/aapt2 dump xmltree --file "$f" "$apk"; }
+          nsc=$(xmlres member_network_security)
+          grep -q 'cleartextTrafficPermitted.*=false' <<<"$nsc" || { echo "members' APK: cleartext allowed" >&2; exit 1; }
+          [ "$(grep -c 'src.*=' <<<"$nsc" || true)" = 1 ] && grep -q 'src.*="system"' <<<"$nsc" || { echo "members' APK: trust anchors other than system" >&2; exit 1; }
+          [ "$(xmlres member_data_extraction | grep -c 'exclude' || true)" = 10 ] || { echo "members' APK: data extraction rules changed" >&2; exit 1; }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sculptforge-android-${{ startsWith(github.ref, 'refs/tags/v') && 'unsigned' || 'test' }}-${{ matrix.abi }}
+          path: build-android/${{ matrix.abi }}/*.apk
+          retention-days: 14
